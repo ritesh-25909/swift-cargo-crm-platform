@@ -16302,7 +16302,7 @@ const SwiftToolkit = (() => {
   function yieldToBrowser(timeout=50){ return new Promise(resolve=>{ if(window.requestIdleCallback)requestIdleCallback(()=>resolve(),{timeout}); else setTimeout(resolve,0); }); }
   async function buildEntriesChunked(rows, identRows, onProgress){
     const out = new Array(rows.length);
-    const CHUNK = 1000;
+    const CHUNK = 200;
     for (let start = 0; start < rows.length; start += CHUNK){
       const end = Math.min(start + CHUNK, rows.length);
       for (let i = start; i < end; i++) out[i] = makeEntry(rows[i], identRows ? identRows[i] : null);
@@ -16313,7 +16313,7 @@ const SwiftToolkit = (() => {
   }
 
   /* ---------- blocking index (exact / alias / token / prefix / identifier) ---------- */
-  function buildIndex(entries){
+  async function buildIndex(entries){
     const exactIndex = new Map();
     const coreIndex = new Map();
     const tokenIndex = new Map();
@@ -16325,7 +16325,9 @@ const SwiftToolkit = (() => {
     const identIndex = {}; // key -> Map(value -> [idx,...])
     IDENTIFIER_FIELDS.forEach(f => { identIndex[f.key] = new Map(); });
 
-    entries.forEach((e, idx) => {
+    let deadline = performance.now() + 8;
+    for (let idx = 0; idx < entries.length; idx++) {
+      const e = entries[idx];
       if (e.normalized){
         if (!exactIndex.has(e.normalized)) exactIndex.set(e.normalized, []);
         exactIndex.get(e.normalized).push(idx);
@@ -16372,12 +16374,15 @@ const SwiftToolkit = (() => {
         if (!m.has(v)) m.set(v, []);
         m.get(v).push(idx);
       });
-    });
+      if (performance.now() >= deadline) { await new Promise(r => setTimeout(r, 0)); deadline = performance.now() + 8; }
+    }
     const identitySignatureIndex = new Map();
-    entries.forEach((e,i)=>{
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
       const ids = identityTokensStrict(e);
       ids.forEach(t=>{ const sig=t.slice(0,3)+'|'+t.slice(-2)+'|'+t.length; if(!identitySignatureIndex.has(sig))identitySignatureIndex.set(sig,new Set()); identitySignatureIndex.get(sig).add(i); });
-    });
+      if (performance.now() >= deadline) { await new Promise(r => setTimeout(r, 0)); deadline = performance.now() + 8; }
+    }
     return { exactIndex, coreIndex, tokenIndex, prefixIndex, soundexIndex, compactPrefixIndex, trigramIndex, tokenFreq, identIndex, identitySignatureIndex };
   }
 
@@ -17127,14 +17132,25 @@ const SwiftToolkit = (() => {
   function fmtTime(ms){ if (!ms) return '—'; return new Date(ms).toLocaleString([], { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' }); }
 
   /* ---------- master: load from IndexedDB on startup ---------- */
-  async function loadPermanentMasterFromDb(){
+  let masterLoadPromise = null;
+  let masterRevision = 0;
+  function loadPermanentMasterFromDb(){
+    if (masterLoadPromise) return masterLoadPromise;
+    const revision = masterRevision;
+    masterLoadPromise = loadSavedMaster(revision).finally(() => { masterLoadPromise = null; });
+    return masterLoadPromise;
+  }
+  async function loadSavedMaster(revision){
     try{
       const rec = await idbGet(MASTER_KEY);
       if (!rec){ renderMasterCard(); return; }
+      if (revision !== masterRevision) return;
+      setMasterStatus('Loading saved master index…', 'pill-gray');
+      const index = await buildIndex(rec.entries);
+      if (revision !== masterRevision) return;
       masterMeta = rec.meta;
       masterEntries = rec.entries;
-      setMasterStatus('Loading saved master index…', 'pill-gray');
-      masterIndex = buildIndex(masterEntries);
+      masterIndex = index;
       masterQuality = analyzeMasterQuality(masterEntries, masterIndex);
       renderMasterCard();
       renderMasterQuality();
@@ -17153,6 +17169,7 @@ const SwiftToolkit = (() => {
 
   /* ---------- master: ingest an uploaded file as the permanent master ---------- */
   async function ingestMasterFile(file){
+    const revision = ++masterRevision;
     try{
       setMasterStatus('Reading workbook…', 'pill-gray');
       const { columnName, rows, identRows, idColumns } = await readWorkbookColumns(file);
@@ -17162,7 +17179,8 @@ const SwiftToolkit = (() => {
       });
       setMasterStatus('Building match index…', 'pill-gray');
       await new Promise(r => setTimeout(r, 0));
-      const index = buildIndex(entries);
+      const index = await buildIndex(entries);
+      if (revision !== masterRevision) return;
       masterEntries = entries;
       masterIndex = index;
       masterQuality = analyzeMasterQuality(entries, index);
@@ -17689,7 +17707,7 @@ const SwiftToolkit = (() => {
   }
 
   async function classifyJOCShippers(names, onProgress){
-    if (!masterEntries.length) await loadPermanentMasterFromDb();
+    if (!masterIndex) await loadPermanentMasterFromDb();
     if (!masterEntries.length || !masterIndex){
       throw new Error('Permanent Swift Customer Master is not loaded. Import it once in Swift & Non-Swift Intelligence before processing JOC files.');
     }
@@ -17776,7 +17794,7 @@ const SwiftToolkit = (() => {
 
     renderRunButtonState();
     loadVerifiedKnowledge().then(renderKnowledgeSummary);
-    loadPermanentMasterFromDb();
+    setTimeout(() => { if (!masterIndex && masterRevision === 0) loadPermanentMasterFromDb(); }, 1200);
   }
 
   return { init, classifyJOCShippers, resolveSwiftCustomer };
