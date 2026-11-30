@@ -26,6 +26,7 @@ export function LegacyWorkspace() {
         id="swift-legacy-frame"
         className="legacy-frame"
         title="Swift Cargo CRM workspace"
+        loading="eager"
         src={`${import.meta.env.BASE_URL}legacy/index.html`}
         allow="clipboard-read; clipboard-write"
       />
