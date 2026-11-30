@@ -2781,6 +2781,8 @@ async function loadWorkspace(){
 
     // Load large/secondary sources independently so one slow or failed request cannot
     // hold the dashboard in a loading state or prevent the remaining sections updating.
+    await critical;
+    // Prioritize dashboard requests before starting bulk data hydration.
     const secondaryTasks = [
       safeLoad('assigned names', loadAssignedNames),
       safeLoad('records', loadRecords).then(()=>{
