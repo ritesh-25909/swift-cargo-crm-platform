@@ -4296,18 +4296,11 @@ async function performImport({ dbName, originalFilename, assignedTo, assignUser,
   let duplicatesSkipped = 0;
   let existingRecordsForDb = [];
   try{
-    // ---------- Workspace-wide duplicate check (spec: never import duplicate data) ----------
-    // Compare the incoming row against ALL existing Data Hub records, not only the current
-    // database. This prevents the same customer from being imported again when it appears in
-    // another source database. The database-specific fetch is still kept for the final count.
+    // Preserve every source row; duplicate detection must never suppress imports.
     if (existingDbId){
       const fetched = await fetchAllRecordsForDatabase(existingDbId);
       existingRecordsForDb = fetched.rows || [];
     }
-    const existingIdentityRecords = await fetchWorkspaceIdentityRecords();
-    const existingDuplicateIndex = buildFolderDuplicateIndex(existingIdentityRecords);
-    const seenInThisBatch = [];
-    const seenDuplicateIndex = { byCompany:new Map(), bySupporting:new Map() };
 
     records = [];
     for (let rowIndex=0; rowIndex<validRows.length; rowIndex++){
@@ -4324,83 +4317,8 @@ async function performImport({ dbName, originalFilename, assignedTo, assignUser,
       });
       Object.assign(rec, dhNormalizeImportedRecordEmails(dhNormalizeImportedRecordPhones(rec)));
 
-      let duplicateMatch = null;
-      const incomingCompany = normalizeCompanyName(rec.company_name);
-
-      // Only records with the SAME normalized company can be candidates for a
-      // duplicate. This avoids O(incoming × entire-workspace) comparisons.
-      const existingCandidates = incomingCompany
-        ? (existingDuplicateIndex.byCompany.get(incomingCompany) || [])
-        : [];
-      for (const existing of existingCandidates){
-        const comparison = isTrueDuplicateRecord(rec, existing);
-        if (comparison.duplicate){
-          duplicateMatch = { existing, comparison, source:'existing' };
-          break;
-        }
-      }
-
-      if (!duplicateMatch && incomingCompany){
-        const batchCandidates = seenDuplicateIndex.byCompany.get(incomingCompany) || [];
-        for (const previous of batchCandidates){
-          const comparison = isTrueDuplicateRecord(rec, previous);
-          if (comparison.duplicate){
-            duplicateMatch = { existing:previous, comparison, source:'batch' };
-            break;
-          }
-        }
-      }
-
-      if (duplicateMatch){
-        duplicatesSkipped++;
-        if (window.SWIFT_DEBUG_PERF) console.debug('[DUPLICATE SKIPPED]', {
-          incomingCompany: String(rec.company_name || '').trim(),
-          matchedExistingCompany: String(duplicateMatch.existing?.company_name || '').trim(),
-          reason: duplicateMatch.comparison.reason,
-          matchedIdentity: duplicateMatch.comparison.matchedIdentity || null,
-          source: duplicateMatch.source,
-          rowIndex: rowIndex + 1,
-          file: originalFilename
-        });
-        continue;
-      }
-
-      const incomingSupporting = dhDuplicateIdentityValues(rec);
-      let sharedFieldRecord = null;
-      for (const identity of incomingSupporting){
-        const candidates = existingDuplicateIndex.bySupporting.get(identity) || [];
-        sharedFieldRecord = candidates.find(existing=>{
-          return normalizeCompanyName(existing.company_name) !== incomingCompany;
-        }) || null;
-        if (sharedFieldRecord) break;
-      }
-      if (sharedFieldRecord){
-        if (window.SWIFT_DEBUG_PERF) console.debug('[UNIQUE IMPORT]', {
-          incomingCompany: String(rec.company_name || '').trim(),
-          sharedIdentityDetected: true,
-          sharedWithCompany: String(sharedFieldRecord.company_name || '').trim(),
-          decision: 'IMPORT — different company identity',
-          rowIndex: rowIndex + 1,
-          file: originalFilename
-        });
-      }
-
-      seenInThisBatch.push(rec);
       records.push(rec);
 
-      // Add accepted rows to the in-memory batch index so a later row in the
-      // same XLSX is compared only against rows with the same company/supporting
-      // identity, while still allowing shared fields across different companies.
-      if (incomingCompany){
-        let list = seenDuplicateIndex.byCompany.get(incomingCompany);
-        if (!list){ list=[]; seenDuplicateIndex.byCompany.set(incomingCompany,list); }
-        list.push(rec);
-      }
-      incomingSupporting.forEach(identity=>{
-        let list = seenDuplicateIndex.bySupporting.get(identity);
-        if (!list){ list=[]; seenDuplicateIndex.bySupporting.set(identity,list); }
-        list.push(rec);
-      });
       // Keep the main thread responsive during both manual and folder imports.
       if (rowIndex && rowIndex % 1000 === 0) await new Promise(resolve=>setTimeout(resolve,0));
     }
@@ -8034,75 +7952,10 @@ function duplicateValueDetails(r){
   return fields.map(([field,key])=>({field,value:String(r?.[key]??'').trim()})).filter(x=>x.value);
 }
 async function dhRemoveDuplicates(){
-  if (!S.isAdmin){ toast('Only Admins can remove duplicate records.','error'); return; }
-  const PAGE=1000, rows=[]; let from=0;
-  // Always resolve database_id against the authoritative `databases` table.
-  // Do not trust records.database_name because that field may be missing/stale.
-  let databaseNameById = new Map();
-  try{
-    const {data:dbRows,error:dbError}=await supa.from('databases').select('id,name').order('id',{ascending:true});
-    if(dbError) throw dbError;
-    (dbRows||[]).forEach(db=> databaseNameById.set(String(db.id), String(db.name||'').trim()));
-
-    while(true){
-      const {data,error}=await supa.from('records').select('id,company_name,database_id,database_name,contact_person').order('id',{ascending:true}).range(from,from+PAGE-1);
-      if(error) throw error;
-      (data||[]).forEach(r=>{
-        const exactName = r.database_id != null ? databaseNameById.get(String(r.database_id)) : '';
-        r.database_name = exactName || String(r.database_name||'').trim() || 'Database name unavailable';
-      });
-      rows.push(...(data||[]));
-      if(!data || data.length<PAGE) break;
-      from+=PAGE;
-    }
-  }catch(error){ toast('Could not scan Data Hub for duplicate company names: '+error.message,'error'); return; }
-
-  // Cleanup rule: Company Name is the duplicate key. Keep the first complete record and
-  // remove every later complete record with the same normalized Company Name.
-  const groups=new Map();
-  rows.forEach(r=>{
-    const key=normalizeCompanyName(r.company_name);
-    if(!key) return;
-    let g=groups.get(key);
-    if(!g){ g={companyName:String(r.company_name||'').trim(),kept:r,removed:[]}; groups.set(key,g); }
-    else g.removed.push(r);
-  });
-  const duplicateGroups=[...groups.values()].filter(g=>g.removed.length);
-  const duplicates=duplicateGroups.flatMap(g=>g.removed);
-  if(!duplicates.length){ toast('No duplicate Company Names found in Data Hub.','success'); return; }
-
-  const preview=duplicateGroups.slice(0,3).map(g=>g.companyName).join(', ');
-  confirmAction('Remove duplicate Company Names?',
-    `This will permanently remove ${duplicates.length.toLocaleString()} complete duplicate record(s). The first record for each Company Name will be kept.${preview?` Example: ${esc(preview)}${duplicateGroups.length>3?'…':''}`:''}`,
-    async()=>{
-      const report=duplicateGroups.map(g=>{
-        const dbMap=new Map();
-        g.removed.forEach(r=>{
-          const key=String(r.database_id??('name:'+(r.database_name||'unknown')));
-          if(!dbMap.has(key)) dbMap.set(key,{id:r.database_id??null,name:r.database_name||'Unknown database',count:0});
-          dbMap.get(key).count++;
-        });
-        return {
-          removedAt:new Date().toISOString(), companyName:g.companyName,
-          keptDatabaseId:g.kept.database_id ?? null,
-          keptDatabaseName:g.kept.database_name || (g.kept.database_id != null ? (databaseNameById.get(String(g.kept.database_id)) || 'Database name unavailable') : 'Database name unavailable'),
-          keptRecordId:g.kept.id,
-          removedCount:g.removed.length, totalRecords:g.removed.length+1,
-          removedDatabases:[...dbMap.values()].map(db=>({ ...db, name: db.id != null ? (databaseNameById.get(String(db.id)) || db.name || 'Database name unavailable') : (db.name || 'Database name unavailable') }))
-        };
-      });
-      const ids=duplicates.map(r=>r.id).filter(Boolean), BATCH=500;
-      for(let i=0;i<ids.length;i+=BATCH){
-        const {error}=await supa.rpc('crm_archive_rows',{k:'records',ids:ids.slice(i,i+BATCH).map(String)});
-        if(error){ toast(error.message,'error'); return; }
-      }
-      saveRemovedDuplicatesReport(report);
-      dhOnRecordsRemoved(ids);
-      await loadRecords(); flagDuplicates(); refreshAllDataView(); renderDatabaseList(); renderDashboard();
-      toast(`${duplicates.length.toLocaleString()} duplicate record(s) removed.`,'success');
-      logAudit('remove_duplicate_company_records',{count:duplicates.length,groups:duplicateGroups.length});
-      setTimeout(dhShowRemovedDuplicates,120);
-    });
+  // Safety policy: company-name similarity is not authorization to archive records.
+  // Keep the existing review interface; never mutate customer data from this action.
+  await dhOpenDupCompaniesModal();
+  toast('Review only: no customer records have been removed.','success');
 }
 
 function dhShowRemovedDuplicates(){
@@ -8465,8 +8318,8 @@ function renderDatabaseList(){
     return `<button class="dbb-chip ${S.dbHub.statusFilter===c.key?'active':''}" data-key="${c.key}">${esc(c.label)} <span>${count}</span></button>`;
   }).join('');
   const duplicateActionHtml = `
-    <button type="button" class="dbb-chip dbb-action-chip dbb-remove-duplicates-chip" id="dbb-remove-duplicates-btn" title="Find and permanently remove duplicate records">
-      <span class="dbb-action-dot"></span>Remove Duplicates
+    <button type="button" class="dbb-chip dbb-action-chip dbb-remove-duplicates-chip" id="dbb-remove-duplicates-btn" title="Review possible duplicate companies without removing records">
+      <span class="dbb-action-dot"></span>Review Duplicates
     </button>
     <button type="button" class="dbb-chip dbb-action-chip dbb-removed-details-chip" id="dbb-removed-duplicates-btn" title="View detailed information about removed duplicate values">
       <span class="dbb-action-dot"></span>Removed Duplicate values <span id="dbb-removed-duplicates-count">${getRemovedDuplicatesTotalCount()}</span>
@@ -16062,57 +15915,9 @@ async function addClassifiedJOCToDataHub(){
 
   if (button) button.textContent = 'Checking existing JOC shippers…';
 
-  // Query ALL existing JOC records directly from Supabase instead of relying on
-  // S.records (which is intentionally capped at 50,000 rows).
-  let existingJocRows = [];
-  try{
-    const { data: existingData, error: existingErr } = await supa
-      .from('records')
-      .select('company_name,database_name')
-      .ilike('database_name', 'JOC - %')
-      .limit(1000000);
-    if(existingErr) throw existingErr;
-    existingJocRows = Array.isArray(existingData) ? existingData : [];
-  }catch(e){
-    console.error('JOC duplicate scan failed:', e);
-    toast(`Could not check existing JOC shippers: ${e.message || e}`, 'error');
-    if(button){button.dataset.busy='';button.disabled=false;button.textContent='Add Classified JOC to Data Hub';}
-    return false;
-  }
-
-  const existingShippers = new Set(
-    existingJocRows.map(r => exactShipperKey(r.company_name)).filter(Boolean)
-  );
-
+  // Preserve all classified JOC rows; repeated shipper names are not deletion keys.
   const removedDuplicates = [];
-  const newAnalyticsRows = [];
-  const seenThisImport = new Set();
-
-  for (const g of analytics.rows){
-    const shipper = String(g?.shipper ?? '').trim();
-    const key = exactShipperKey(shipper);
-    if (!key) continue;
-
-    if (existingShippers.has(key)){
-      removedDuplicates.push({
-        shipper,
-        reason: 'Exact duplicate already exists in JOC Data Hub'
-      });
-      continue;
-    }
-
-    if (seenThisImport.has(key)){
-      removedDuplicates.push({
-        shipper,
-        reason: 'Exact duplicate appears more than once in this JOC import'
-      });
-      continue;
-    }
-
-    seenThisImport.add(key);
-    existingShippers.add(key);
-    newAnalyticsRows.push(g);
-  }
+  const newAnalyticsRows = [...analytics.rows];
 
   // Keep the result visible in the JOC app for this processing run.
   window.__lastJOCDedup = {
