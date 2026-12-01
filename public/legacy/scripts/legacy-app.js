@@ -4298,10 +4298,11 @@ async function performImport({ dbName, originalFilename, assignedTo, assignUser,
   let duplicatesSkipped = 0;
   let existingRecordsForDb = [];
   try{
-    // Preserve every source row; duplicate detection must never suppress imports.
+    // Preserve stored rows; reconcile exact matches only when updating the same database.
     if (existingDbId){
       const fetched = await fetchAllRecordsForDatabase(existingDbId);
-      existingRecordsForDb = fetched.rows || [];
+      if (fetched.error) throw new Error("Cannot verify existing records: " + fetched.error.message);
+      existingRecordsForDb = (fetched.rows || []).filter(r => String(r.database_id) === String(existingDbId));
     }
 
     records = [];
@@ -4325,6 +4326,18 @@ async function performImport({ dbName, originalFilename, assignedTo, assignUser,
       if (rowIndex && rowIndex % 1000 === 0) await new Promise(resolve=>setTimeout(resolve,0));
     }
 
+    // Match complete imported field values, not company names or shared phone numbers.
+    // Consume existing matches once each to preserve repeated rows within a source file.
+    if (existingDbId){
+      const key = r => JSON.stringify([...IMPORT_VALID_FIELDS].map(f => String(r[f] ?? '')));
+      const available = new Map();
+      for (const r of existingRecordsForDb){ const k=key(r); available.set(k,(available.get(k)||0)+1); }
+      records = records.filter(r=>{
+        const k=key(r), n=available.get(k)||0;
+        if (!n) return true;
+        available.set(k,n-1); duplicatesSkipped++; return false;
+      });
+    }
     const BATCH = 500;
     // A handful of batches in flight at once, rather than one-at-a-time — cuts total wait
     // roughly by the concurrency factor without firing hundreds of simultaneous requests at
@@ -4366,6 +4379,7 @@ async function performImport({ dbName, originalFilename, assignedTo, assignUser,
       }
     }
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunks.length) || 1 }, worker));
+    if (!records.length) onProgress(validRows.length, validRows.length);
 
     if (firstError){
       const failedRows = Math.max(0, records.length - completedRecords);
@@ -4436,6 +4450,12 @@ async function performImport({ dbName, originalFilename, assignedTo, assignUser,
   // they're not on the critical path.
   const finalRowCount = existingRecordsForDb.length + records.length;
   const finalCustomerCount = countCountableCustomers(existingRecordsForDb.concat(records));
+  console.info('[IMPORT CUSTOMER RECONCILIATION]', {databaseId:dbRow.id, sourceRows:validRows.length,
+    sourceCustomers:customerCount, exactMatchesRetained:duplicatesSkipped, insertedRows:records.length,
+    storedRows:finalRowCount, storedCustomers:finalCustomerCount});
+  S._dbMetrics?.delete(String(dbRow.id));
+  S.dbHub?.recordCache?.delete(String(dbRow.id));
+  S.dbHub?.recordCacheMeta?.delete(String(dbRow.id));
   dbRow.status = 'completed'; dbRow.row_count = finalRowCount; dbRow.customer_count = finalCustomerCount;
   delete dbRow._importPct;
   upsertLocalDatabase(dbRow); refreshDataHubCardsOnly();
@@ -4842,8 +4862,7 @@ async function dhFetchDatabaseRowsForMetrics(db){
   }
   const first=await scan('database_id',db.id);
   if(!first.ok) return first;
-  // Legacy rows that only carry database_name — same fallback the Data Hub loader uses.
-  if(!byId.size && dhCleanText(db.name)!==''){ const second=await scan('database_name',dhCleanText(db.name)); if(!second.ok) return second; }
+  // Count only records explicitly linked to this database ID. Never borrow another database by name.
   return {ok:true,rows:[...byId.values()]};
 }
 
